@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+LOG_FILE="/var/log/tma-lab-bootstrap.log"
+exec > >(tee -a "$${LOG_FILE}") 2>&1
+
+log() {
+  echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] $*"
+}
+
+APP_DIR="/opt/tma-lab"
+BUNDLE_PATH="/tmp/tma-lab-bundle.tar.gz"
+AWS_REGION="${aws_region}"
+ECR_REGISTRY="${ecr_registry}"
+IMAGE_TAG="${image_tag}"
+S3_BUCKET="${s3_bucket}"
+S3_KEY="${s3_key}"
+BASE_DOMAIN="${base_domain}"
+
+log "[1/7] Installing system prerequisites..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get -o Acquire::Retries=5 update -y
+apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates curl gnupg jq openssl unzip
+
+log "[2/7] Installing Docker Engine and Compose plugin..."
+install -m 0755 -d /etc/apt/keyrings
+if [ ! -f /etc/apt/keyrings/docker.asc ]; then
+  curl -fsSL --max-time 60 --retry 5 --retry-all-errors https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+fi
+
+. /etc/os-release
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $${VERSION_CODENAME} stable" \
+  > /etc/apt/sources.list.d/docker.list
+
+apt-get -o Acquire::Retries=5 update -y
+apt-get -o Acquire::Retries=5 install -y --no-install-recommends docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+systemctl enable --now docker
+usermod -aG docker ubuntu || true
+
+log "[3/7] Installing AWS CLI v2..."
+if ! command -v aws >/dev/null 2>&1; then
+  curl -fsSL --max-time 120 --retry 5 --retry-all-errors "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+  unzip -q -o /tmp/awscliv2.zip -d /tmp
+  /tmp/aws/install --update
+  rm -rf /tmp/aws /tmp/awscliv2.zip
+fi
+
+log "[4/7] Downloading deployment bundle from s3://$${S3_BUCKET}/$${S3_KEY}..."
+attempt=1
+until aws s3 cp "s3://$${S3_BUCKET}/$${S3_KEY}" "$${BUNDLE_PATH}" --region "$${AWS_REGION}"; do
+  if [ "$${attempt}" -ge 5 ]; then
+    log "ERROR: Failed to download deployment bundle after $${attempt} attempts."
+    exit 1
+  fi
+  log "Retrying S3 bundle download ($${attempt}/5)..."
+  attempt=$((attempt + 1))
+  sleep 5
+done
+
+mkdir -p "$${APP_DIR}"
+tar -xzf "$${BUNDLE_PATH}" -C "$${APP_DIR}"
+rm -f "$${BUNDLE_PATH}"
+
+if [ "$${BASE_DOMAIN}" != "tma-lab.local" ] && [ -f "$${APP_DIR}/nginx/conf.d/subdomains.conf" ]; then
+  sed -i "s/tma-lab\.local/$${BASE_DOMAIN}/g" "$${APP_DIR}/nginx/conf.d/subdomains.conf"
+fi
+
+log "[5/7] Generating isolated runtime secrets in $${APP_DIR}/.env..."
+if [ ! -f "$${APP_DIR}/.env" ]; then
+  cat > "$${APP_DIR}/.env" <<EOF
+NGINX_PORT=80
+ECR_REGISTRY=$${ECR_REGISTRY}
+IMAGE_TAG=$${IMAGE_TAG}
+
+MYSQL_ROOT_PASSWORD=$(openssl rand -hex 32)
+MYSQL_USER=tma_mysql_user
+MYSQL_PASSWORD=$(openssl rand -hex 32)
+
+POSTGRES_DB=postgres
+POSTGRES_USER=tma_pg_user
+POSTGRES_PASSWORD=$(openssl rand -hex 32)
+
+MONGO_INITDB_ROOT_USERNAME=tma_mongo_root
+MONGO_INITDB_ROOT_PASSWORD=$(openssl rand -hex 32)
+MONGO_APP_DB=nodejs_db
+MONGO_APP_USER=tma_mongo_user
+MONGO_APP_PASSWORD=$(openssl rand -hex 32)
+
+REDIS_PASSWORD=$(openssl rand -hex 32)
+
+AWS_REGION=$${AWS_REGION}
+DYNAMODB_TABLE=tma_incidents
+DYNAMODB_ENDPOINT=http://dynamodb-local:8000
+AWS_ACCESS_KEY_ID=localdevkey
+AWS_SECRET_ACCESS_KEY=localdevsecret
+
+RAILS_SECRET_KEY_BASE=$(openssl rand -hex 32)
+EOF
+  chmod 600 "$${APP_DIR}/.env"
+fi
+
+chown -R ubuntu:ubuntu "$${APP_DIR}"
+
+log "[6/7] Authenticating to ECR ($${ECR_REGISTRY}) and starting stack..."
+aws ecr get-login-password --region "$${AWS_REGION}" | docker login --username AWS --password-stdin "$${ECR_REGISTRY}"
+
+cd "$${APP_DIR}"
+docker compose -f compose.deploy.yaml pull
+docker compose -f compose.deploy.yaml up -d
+
+log "[7/7] Running bounded health checks (max 300s)..."
+ENDPOINTS=(
+  "/healthz"
+  "/php/healthz"
+  "/nodejs/healthz"
+  "/python/healthz"
+  "/golang/healthz"
+  "/springboot/healthz"
+  "/quarkus/healthz"
+  "/rails/healthz"
+)
+
+max_checks=30
+check=1
+all_ok=false
+
+while [ "$${check}" -le "$${max_checks}" ]; do
+  failed=0
+  for ep in "$${ENDPOINTS[@]}"; do
+    if ! curl -fsS --max-time 5 "http://127.0.0.1$${ep}" >/dev/null 2>&1; then
+      failed=$((failed + 1))
+    fi
+  done
+
+  if [ "$${failed}" -eq 0 ]; then
+    all_ok=true
+    break
+  fi
+
+  log "Health check attempt $${check}/$${max_checks}: $${failed} endpoint(s) pending..."
+  check=$((check + 1))
+  sleep 10
+done
+
+docker compose -f compose.deploy.yaml ps
+
+if [ "$${all_ok}" = true ]; then
+  log "Bootstrap complete: all 8 endpoints (proxy + 7 apps) returned healthy."
+else
+  log "WARNING: Bootstrap finished bounded wait with some endpoints still starting; inspect 'docker compose -f compose.deploy.yaml logs'."
+fi

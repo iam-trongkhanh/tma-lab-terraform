@@ -1,0 +1,47 @@
+# Terraform state, plans, local cache, and actual variable files
+*.tfstate
+*.tfstate.*
+.terraform/
+!.terraform.lock.hcl
+tfplan
+*.tfplan
+*.plan
+*.tfvars
+*.tfvars.json
+!terraform.tfvars.example
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Credentials, environment files, and private keys
+.env
+.env.*
+.aws/
+*.credentials
+*.token
+*.pem
+*.key
+*.ppk
+id_rsa*
+id_ed25519*
+
+# Bundles, logs, temporary and editor swap files
+dist/
+*.tar.gz
+*.log
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Application code & generated documentation (kept out of Terraform-only repo)
+apps/
+database/
+nginx/
+docs/
+README.md
